@@ -180,11 +180,32 @@ int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
         int n = lws_serve_http_file(wsi, server->index, content_type, NULL, 0);
         if (n < 0 || (n > 0 && lws_http_transaction_completed(wsi))) return 1;
       } else {
+        int inm_len = lws_hdr_copy(wsi, buf, sizeof(buf), WSI_TOKEN_HTTP_IF_NONE_MATCH);
+        if (inm_len > 0 && strstr(buf, index_html_etag) != NULL) {
+          if (lws_add_http_header_status(wsi, HTTP_STATUS_NOT_MODIFIED, &p, end) ||
+              lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_ETAG, (const unsigned char *)index_html_etag,
+                                           (int)strlen(index_html_etag), &p, end) ||
+              lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_CACHE_CONTROL,
+                                           (const unsigned char *)"public, max-age=0, must-revalidate", 34, &p, end) ||
+              lws_add_http_header_by_name(wsi, (const unsigned char *)"vary:",
+                                          (const unsigned char *)"Accept-Encoding", 15, &p, end) ||
+              lws_finalize_http_header(wsi, &p, end) ||
+              lws_write(wsi, buffer + LWS_PRE, p - (buffer + LWS_PRE), LWS_WRITE_HTTP_HEADERS) < 0)
+            return 1;
+          goto try_to_reuse;
+        }
+
         char *output = (char *)index_html;
         size_t output_len = index_html_len;
         if (lws_add_http_header_status(wsi, HTTP_STATUS_OK, &p, end) ||
             lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_CONTENT_TYPE, (const unsigned char *)content_type, 9, &p,
-                                         end))
+                                         end) ||
+            lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_ETAG, (const unsigned char *)index_html_etag,
+                                         (int)strlen(index_html_etag), &p, end) ||
+            lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_CACHE_CONTROL,
+                                         (const unsigned char *)"public, max-age=0, must-revalidate", 34, &p, end) ||
+            lws_add_http_header_by_name(wsi, (const unsigned char *)"vary:",
+                                        (const unsigned char *)"Accept-Encoding", 15, &p, end))
           return 1;
 #ifdef LWS_WITH_HTTP_STREAM_COMPRESSION
         if (!uncompress_html(&output, &output_len)) return 1;

@@ -41,8 +41,9 @@ export class Terminal extends Component<Props, State> {
     private zoomIndex = 2; // 100% default
 
     async componentDidMount() {
-        await this.xterm.refreshToken();
+        const tokenPromise = this.xterm.refreshToken();
         this.xterm.open(this.container);
+        await tokenPromise;
         this.xterm.connect();
 
         const isMobile = isMobileDevice();
@@ -184,7 +185,7 @@ export class Terminal extends Component<Props, State> {
             // VisualViewport resize listener for software keyboard appearances
             if (window.visualViewport) {
                 const onVisualViewportResize = () => {
-                    this.xterm.fit();
+                    this.xterm.scheduleFit();
                 };
                 window.visualViewport.addEventListener('resize', onVisualViewportResize);
                 this.unmountCleanups.push(() => {

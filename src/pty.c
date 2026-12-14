@@ -35,9 +35,15 @@ HRESULT (WINAPI *pResizePseudoConsole)(HPCON, COORD);
 void (WINAPI *pClosePseudoConsole)(HPCON);
 #endif
 
-static void alloc_cb(uv_handle_t *unused, size_t suggested_size, uv_buf_t *buf) {
-  buf->base = xmalloc(suggested_size);
-  buf->len = suggested_size;
+static void alloc_cb(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf) {
+  pty_process *process = (pty_process *) handle->data;
+  if (process != NULL && process->read_buf != NULL && process->read_buf_offset < process->read_buf_cap) {
+    buf->base = (char *) (process->read_buf + process->read_buf_headroom + process->read_buf_offset);
+    buf->len = process->read_buf_cap - process->read_buf_offset;
+  } else {
+    buf->base = xmalloc(suggested_size);
+    buf->len = suggested_size;
+  }
 }
 
 static void close_cb(uv_handle_t *handle) { free(handle); }
@@ -60,18 +66,61 @@ void pty_buf_free(pty_buf_t *buf) {
   free(buf);
 }
 
-static void read_cb(uv_stream_t *stream, ssize_t n, const uv_buf_t *buf) {
-  uv_read_stop(stream);
-  pty_process *process = (pty_process *) stream->data;
-  if (n <= 0) {
-    if (n == UV_ENOBUFS || n == 0) return;
-    process->read_cb(process, NULL, true);
-    goto done;
-  }
-  process->read_cb(process, pty_buf_init(buf->base, (size_t) n), false);
+static void pty_start_read(pty_process *process);
 
-done:
-  free(buf->base);
+static void read_cb(uv_stream_t *stream, ssize_t n, const uv_buf_t *buf) {
+  pty_process *process = (pty_process *) stream->data;
+  bool using_shared = (process != NULL && process->read_buf != NULL &&
+                       buf->base == (char *) (process->read_buf + process->read_buf_headroom + process->read_buf_offset));
+
+  if (n <= 0) {
+    if (!using_shared && buf->base != NULL) free(buf->base);
+    if (n == UV_ENOBUFS || n == 0) {
+      return;
+    }
+    uv_read_stop(stream);
+    if (process != NULL) {
+      process->reading = false;
+      process->read_cb(process, NULL, 0, true);
+    }
+    return;
+  }
+
+  size_t total = (size_t) n;
+#ifndef _WIN32
+  // Coalesce any additional bytes already buffered in the kernel PTY without blocking
+  if (using_shared) {
+    size_t avail = process->read_buf_cap - process->read_buf_offset;
+    if (total < avail) {
+      uv_os_fd_t fd;
+      if (uv_fileno((uv_handle_t *) stream, &fd) == 0) {
+        while (total < avail) {
+          ssize_t more = read(fd, buf->base + total, avail - total);
+          if (more > 0) {
+            total += (size_t) more;
+          } else {
+            if (more < 0 && errno == EINTR) continue;
+            break;
+          }
+        }
+      }
+    }
+  }
+#endif
+
+  if (using_shared) {
+    process->read_buf_offset += total;
+    if (process->read_buf_offset >= process->read_buf_cap) {
+      uv_read_stop(stream);
+      process->reading = false;
+    }
+    process->read_cb(process, process->read_buf + process->read_buf_headroom, process->read_buf_offset, false);
+  } else {
+    uv_read_stop(stream);
+    if (process != NULL) process->reading = false;
+    process->read_cb(process, (unsigned char *) buf->base, total, false);
+    free(buf->base);
+  }
 }
 
 static void write_cb(uv_write_t *req, int unused) {
@@ -79,6 +128,8 @@ static void write_cb(uv_write_t *req, int unused) {
   pty_buf_free(buf);
   free(req);
 }
+
+static void write_raw_cb(uv_write_t *req, int unused) { free(req); }
 
 pty_process *process_init(void *ctx, uv_loop_t *loop, char *argv[], char *envp[]) {
   pty_process *process = xmalloc(sizeof(pty_process));
@@ -119,18 +170,48 @@ void process_free(pty_process *process) {
   free(process->envp);
 }
 
+void pty_set_read_buffer(pty_process *process, unsigned char *buf, size_t headroom, size_t cap) {
+  if (process == NULL) return;
+  process->read_buf = buf;
+  process->read_buf_headroom = headroom;
+  process->read_buf_cap = cap;
+  process->read_buf_offset = 0;
+}
+
+void pty_reset_read_buffer(pty_process *process) {
+  if (process == NULL) return;
+  process->read_buf_offset = 0;
+}
+
+void pty_suspend_read(pty_process *process) {
+  if (process == NULL) return;
+  if (process->reading && process->out != NULL) {
+    uv_read_stop((uv_stream_t *) process->out);
+    process->reading = false;
+  }
+}
+
+static void pty_start_read(pty_process *process) {
+  if (process == NULL || process->paused || process->reading || process->out == NULL) return;
+  process->out->data = process;
+  if (uv_read_start((uv_stream_t *) process->out, alloc_cb, read_cb) == 0) {
+    process->reading = true;
+  }
+}
+
 void pty_pause(pty_process *process) {
   if (process == NULL) return;
-  if (process->paused) return;
-  uv_read_stop((uv_stream_t *) process->out);
+  process->paused = true;
+  pty_suspend_read(process);
 }
 
 void pty_resume(pty_process *process) {
   if (process == NULL) return;
-  if (!process->paused) return;
-  process->out->data = process;
-  uv_read_start((uv_stream_t *) process->out, alloc_cb, read_cb);
+  process->paused = false;
+  pty_start_read(process);
 }
+
+void pty_continue_read(pty_process *process) { pty_start_read(process); }
 
 int pty_write(pty_process *process, pty_buf_t *buf) {
   if (process == NULL) {
@@ -141,6 +222,16 @@ int pty_write(pty_process *process, pty_buf_t *buf) {
   uv_write_t *req = xmalloc(sizeof(uv_write_t));
   req->data = buf;
   return uv_write(req, (uv_stream_t *) process->in, &b, 1, write_cb);
+}
+
+int pty_write_bytes(pty_process *process, const char *data, size_t len) {
+  if (process == NULL) return UV_ESRCH;
+  if (len == 0) return 0;
+  uv_write_t *req = xmalloc(sizeof(uv_write_t) + len);
+  char *payload = (char *) (req + 1);
+  memcpy(payload, data, len);
+  uv_buf_t b = uv_buf_init(payload, (unsigned int) len);
+  return uv_write(req, (uv_stream_t *) process->in, &b, 1, write_raw_cb);
 }
 
 bool pty_resize(pty_process *process) {

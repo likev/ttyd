@@ -23,7 +23,7 @@ typedef struct {
 
 struct pty_process_;
 typedef struct pty_process_ pty_process;
-typedef void (*pty_read_cb)(pty_process *, pty_buf_t *, bool);
+typedef void (*pty_read_cb)(pty_process *, unsigned char *, size_t, bool);
 typedef void (*pty_exit_cb)(pty_process *);
 
 struct pty_process_ {
@@ -47,6 +47,13 @@ struct pty_process_ {
   uv_pipe_t *in;
   uv_pipe_t *out;
   bool paused;
+  bool reading;
+
+  // Optional caller-owned reusable read buffer with headroom (e.g. LWS_PRE + 1)
+  unsigned char *read_buf;
+  size_t read_buf_headroom;
+  size_t read_buf_cap;
+  size_t read_buf_offset;
 
   pty_read_cb read_cb;
   pty_exit_cb exit_cb;
@@ -58,10 +65,15 @@ void pty_buf_free(pty_buf_t *buf);
 pty_process *process_init(void *ctx, uv_loop_t *loop, char *argv[], char *envp[]);
 bool process_running(pty_process *process);
 void process_free(pty_process *process);
+void pty_set_read_buffer(pty_process *process, unsigned char *buf, size_t headroom, size_t cap);
+void pty_reset_read_buffer(pty_process *process);
+void pty_suspend_read(pty_process *process);
 int pty_spawn(pty_process *process, pty_read_cb read_cb, pty_exit_cb exit_cb);
 void pty_pause(pty_process *process);
 void pty_resume(pty_process *process);
+void pty_continue_read(pty_process *process);
 int pty_write(pty_process *process, pty_buf_t *buf);
+int pty_write_bytes(pty_process *process, const char *data, size_t len);
 bool pty_resize(pty_process *process);
 bool pty_kill(pty_process *process, int sig);
 

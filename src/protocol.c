@@ -78,18 +78,54 @@ static pty_ctx_t *pty_ctx_init(struct pss_tty *pss) {
 
 static void pty_ctx_free(pty_ctx_t *ctx) { free(ctx); }
 
-static void process_read_cb(pty_process *process, pty_buf_t *buf, bool eof) {
+static void free_timer_cb(uv_handle_t *handle) { free(handle); }
+
+static void schedule_output_flush(struct pss_tty *pss) {
+  if (pss->flush_timer != NULL && pss->flush_timer_active) {
+    uv_timer_stop(pss->flush_timer);
+    pss->flush_timer_active = false;
+  }
+  pty_suspend_read(pss->process);
+  lws_callback_on_writable(pss->wsi);
+}
+
+static void flush_timer_cb(uv_timer_t *timer) {
+  struct pss_tty *pss = (struct pss_tty *)timer->data;
+  if (pss == NULL) return;
+  pss->flush_timer_active = false;
+  if (pss->out_len > 0 || pss->lws_close_status > LWS_CLOSE_STATUS_NOSTATUS) {
+    pty_suspend_read(pss->process);
+    lws_callback_on_writable(pss->wsi);
+  }
+}
+
+static void process_read_cb(pty_process *process, unsigned char *data, size_t len, bool eof) {
   pty_ctx_t *ctx = (pty_ctx_t *)process->ctx;
   if (ctx->ws_closed) {
-    pty_buf_free(buf);
     return;
   }
 
-  if (eof && !process_running(process))
-    ctx->pss->lws_close_status = process->exit_code == 0 ? 1000 : 1006;
-  else
-    ctx->pss->pty_buf = buf;
-  lws_callback_on_writable(ctx->pss->wsi);
+  struct pss_tty *pss = ctx->pss;
+  if (eof && !process_running(process)) {
+    pss->lws_close_status = process->exit_code == 0 ? 1000 : 1006;
+    schedule_output_flush(pss);
+    return;
+  }
+
+  if (data != NULL && len > 0) {
+    // data points directly to pss->out_buf + LWS_PRE + 1 (zero-copy)
+    pss->out_len = len;
+    uint64_t now = uv_now(server->loop);
+    // Flush immediately if buffer reached threshold, or if idle (>4ms since last write) for 0ms interactive echo latency.
+    // Otherwise coalesce active burst output for up to 2ms while continuing to read into out_buf.
+    if (len >= PTY_COALESCE_THRESHOLD ||
+        (!pss->flush_timer_active && (now - pss->last_write_ms) >= PTY_COALESCE_WINDOW_MS)) {
+      schedule_output_flush(pss);
+    } else if (pss->flush_timer != NULL && !pss->flush_timer_active) {
+      pss->flush_timer_active = true;
+      uv_timer_start(pss->flush_timer, flush_timer_cb, PTY_COALESCE_DELAY_MS, 0);
+    }
+  }
 }
 
 static void process_exit_cb(pty_process *process) {
@@ -102,7 +138,7 @@ static void process_exit_cb(pty_process *process) {
   lwsl_notice("process exited with code %d, pid: %d\n", process->exit_code, process->pid);
   ctx->pss->process = NULL;
   ctx->pss->lws_close_status = process->exit_code == 0 ? 1000 : 1006;
-  lws_callback_on_writable(ctx->pss->wsi);
+  schedule_output_flush(ctx->pss);
 
 done:
   pty_ctx_free(ctx);
@@ -152,6 +188,7 @@ static bool spawn_process(struct pss_tty *pss, uint16_t columns, uint16_t rows) 
   if (server->cwd != NULL) process->cwd = strdup(server->cwd);
   if (columns > 0) process->columns = columns;
   if (rows > 0) process->rows = rows;
+  pty_set_read_buffer(process, pss->out_buf, LWS_PRE + 1, PTY_OUT_BUF_SIZE);
   if (pty_spawn(process, process_read_cb, process_exit_cb) != 0) {
     lwsl_err("pty_spawn: %d (%s)\n", errno, strerror(errno));
     process_free(process);
@@ -164,20 +201,15 @@ static bool spawn_process(struct pss_tty *pss, uint16_t columns, uint16_t rows) 
   return true;
 }
 
-static void wsi_output(struct lws *wsi, pty_buf_t *buf) {
-  if (buf == NULL) return;
-  char *message = xmalloc(LWS_PRE + 1 + buf->len);
-  char *ptr = message + LWS_PRE;
-
+static void wsi_output(struct lws *wsi, unsigned char *out_buf, size_t len) {
+  if (out_buf == NULL || len == 0) return;
+  unsigned char *ptr = out_buf + LWS_PRE;
   *ptr = OUTPUT;
-  memcpy(ptr + 1, buf->base, buf->len);
-  size_t n = buf->len + 1;
+  size_t n = len + 1;
 
-  if (lws_write(wsi, (unsigned char *)ptr, n, LWS_WRITE_BINARY) < n) {
+  if (lws_write(wsi, ptr, n, LWS_WRITE_BINARY) < (int)n) {
     lwsl_err("write OUTPUT to WS\n");
   }
-
-  free(message);
 }
 
 static bool check_auth(struct lws *wsi, struct pss_tty *pss) {
@@ -235,6 +267,19 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       pss->authenticated = false;
       pss->wsi = wsi;
       pss->lws_close_status = LWS_CLOSE_STATUS_NOSTATUS;
+      pss->out_buf = xmalloc(LWS_PRE + 1 + PTY_OUT_BUF_SIZE);
+      pss->out_len = 0;
+      pss->flush_timer = xmalloc(sizeof(uv_timer_t));
+      uv_timer_init(server->loop, pss->flush_timer);
+      pss->flush_timer->data = pss;
+      pss->flush_timer_active = false;
+      pss->last_write_ms = 0;
+
+#ifndef LWS_WITHOUT_EXTENSIONS
+      // Raise permessage-deflate buffers from LWS default 1KB to 16KB to avoid fragmenting large output
+      lws_set_extension_option(wsi, "permessage-deflate", "tx_buf_size", "14");
+      lws_set_extension_option(wsi, "permessage-deflate", "rx_buf_size", "14");
+#endif
 
       if (server->url_arg) {
         while (lws_hdr_copy_fragment(wsi, buf, sizeof(buf), WSI_TOKEN_HTTP_URI_ARGS, n++) > 0) {
@@ -254,18 +299,38 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
 
     case LWS_CALLBACK_SERVER_WRITEABLE:
       if (!pss->initialized) {
-        if (pss->initial_cmd_index == sizeof(initial_cmds)) {
-          pss->initialized = true;
-          pty_resume(pss->process);
+        while (pss->initial_cmd_index < (int)sizeof(initial_cmds)) {
+          if (send_initial_message(wsi, pss->initial_cmd_index) < 0) {
+            lwsl_err("failed to send initial message, index: %d\n", pss->initial_cmd_index);
+            lws_close_reason(wsi, LWS_CLOSE_STATUS_UNEXPECTED_CONDITION, NULL, 0);
+            return -1;
+          }
+          pss->initial_cmd_index++;
+          if (lws_send_pipe_choked(wsi)) {
+            lws_callback_on_writable(wsi);
+            return 0;
+          }
+        }
+        pss->initialized = true;
+        pty_resume(pss->process);
+        break;
+      }
+
+      if (pss->out_len > 0) {
+        size_t pending_len = pss->out_len;
+        pss->out_len = 0;
+        if (pss->flush_timer != NULL && pss->flush_timer_active) {
+          uv_timer_stop(pss->flush_timer);
+          pss->flush_timer_active = false;
+        }
+        wsi_output(wsi, pss->out_buf, pending_len);
+        pss->last_write_ms = uv_now(server->loop);
+        pty_reset_read_buffer(pss->process);
+        if (pss->lws_close_status > LWS_CLOSE_STATUS_NOSTATUS) {
+          lws_callback_on_writable(wsi);
           break;
         }
-        if (send_initial_message(wsi, pss->initial_cmd_index) < 0) {
-          lwsl_err("failed to send initial message, index: %d\n", pss->initial_cmd_index);
-          lws_close_reason(wsi, LWS_CLOSE_STATUS_UNEXPECTED_CONDITION, NULL, 0);
-          return -1;
-        }
-        pss->initial_cmd_index++;
-        lws_callback_on_writable(wsi);
+        pty_continue_read(pss->process);
         break;
       }
 
@@ -273,27 +338,32 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
         lws_close_reason(wsi, pss->lws_close_status, NULL, 0);
         return 1;
       }
-
-      if (pss->pty_buf != NULL) {
-        wsi_output(wsi, pss->pty_buf);
-        pty_buf_free(pss->pty_buf);
-        pss->pty_buf = NULL;
-        pty_resume(pss->process);
-      }
       break;
 
-    case LWS_CALLBACK_RECEIVE:
-      if (pss->buffer == NULL) {
-        pss->buffer = xmalloc(len);
-        pss->len = len;
-        memcpy(pss->buffer, in, len);
+    case LWS_CALLBACK_RECEIVE: {
+      const char *msg_buf;
+      size_t msg_len;
+      bool single_frame = (pss->buffer == NULL && lws_remaining_packet_payload(wsi) == 0 && lws_is_final_fragment(wsi));
+
+      if (single_frame) {
+        if (len == 0) return 0;
+        msg_buf = (const char *)in;
+        msg_len = len;
       } else {
-        pss->buffer = xrealloc(pss->buffer, pss->len + len);
-        memcpy(pss->buffer + pss->len, in, len);
-        pss->len += len;
+        if (pss->buffer == NULL) {
+          pss->buffer = xmalloc(len);
+          pss->len = len;
+          memcpy(pss->buffer, in, len);
+        } else {
+          pss->buffer = xrealloc(pss->buffer, pss->len + len);
+          memcpy(pss->buffer + pss->len, in, len);
+          pss->len += len;
+        }
+        msg_buf = pss->buffer;
+        msg_len = pss->len;
       }
 
-      const char command = pss->buffer[0];
+      const char command = msg_buf[0];
 
       // check auth
       if (server->credential != NULL && !pss->authenticated && command != JSON_DATA) {
@@ -306,14 +376,14 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       }
 
       // check if there are more fragmented messages
-      if (lws_remaining_packet_payload(wsi) > 0 || !lws_is_final_fragment(wsi)) {
+      if (!single_frame && (lws_remaining_packet_payload(wsi) > 0 || !lws_is_final_fragment(wsi))) {
         return 0;
       }
 
       switch (command) {
         case INPUT:
           if (!server->writable) break;
-          int err = pty_write(pss->process, pty_buf_init(pss->buffer + 1, pss->len - 1));
+          int err = pty_write_bytes(pss->process, msg_buf + 1, msg_len - 1);
           if (err) {
             lwsl_err("uv_write: %s (%s)\n", uv_err_name(err), uv_strerror(err));
             return -1;
@@ -322,7 +392,7 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
         case RESIZE_TERMINAL:
           if (pss->process == NULL) break;
           json_object_put(
-              parse_window_size(pss->buffer + 1, pss->len - 1, &pss->process->columns, &pss->process->rows));
+              parse_window_size(msg_buf + 1, msg_len - 1, &pss->process->columns, &pss->process->rows));
           pty_resize(pss->process);
           break;
         case PAUSE:
@@ -335,7 +405,7 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
           if (pss->process != NULL) break;
           uint16_t columns = 0;
           uint16_t rows = 0;
-          json_object *obj = parse_window_size(pss->buffer, pss->len, &columns, &rows);
+          json_object *obj = parse_window_size(msg_buf, msg_len, &columns, &rows);
           if (server->credential != NULL) {
             struct json_object *o = NULL;
             bool token_presented = json_object_object_get_ex(obj, "AuthToken", &o);
@@ -374,6 +444,7 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
         pss->buffer = NULL;
       }
       break;
+    }
 
     case LWS_CALLBACK_CLOSED:
       if (pss->wsi == NULL) break;
@@ -381,19 +452,33 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       server->client_count--;
       lwsl_notice("WS closed from %s, clients: %d\n", pss->address, server->client_count);
       if (pss->buffer != NULL) free(pss->buffer);
-      if (pss->pty_buf != NULL) pty_buf_free(pss->pty_buf);
       for (int i = 0; i < pss->argc; i++) {
         free(pss->args[i]);
       }
 
       if (pss->process != NULL) {
         ((pty_ctx_t *)pss->process->ctx)->ws_closed = true;
+        pty_pause(pss->process);
+        pty_set_read_buffer(pss->process, NULL, 0, 0);
         if (process_running(pss->process)) {
-          pty_pause(pss->process);
           lwsl_notice("killing process, pid: %d\n", pss->process->pid);
           pty_kill(pss->process, server->sig_code);
         }
       }
+
+      if (pss->flush_timer != NULL) {
+        uv_timer_stop(pss->flush_timer);
+        pss->flush_timer->data = NULL;
+        pss->flush_timer_active = false;
+        uv_close((uv_handle_t *)pss->flush_timer, free_timer_cb);
+        pss->flush_timer = NULL;
+      }
+
+      if (pss->out_buf != NULL) {
+        free(pss->out_buf);
+        pss->out_buf = NULL;
+      }
+      pss->out_len = 0;
 
       if ((server->once || server->exit_no_conn) && server->client_count == 0) {
         lwsl_notice("exiting due to the --once/--exit-no-conn option.\n");

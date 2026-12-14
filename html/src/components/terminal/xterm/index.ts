@@ -12,6 +12,11 @@ import { ZmodemAddon } from './addons/zmodem';
 
 import '@xterm/xterm/css/xterm.css';
 
+declare const __ENABLE_EXTRAS__: boolean;
+
+const CMD_PAUSE_BYTES = new Uint8Array(['2'.charCodeAt(0)]);
+const CMD_RESUME_BYTES = new Uint8Array(['3'.charCodeAt(0)]);
+
 interface TtydTerminal extends Terminal {
     fit(): void;
 }
@@ -89,6 +94,10 @@ export class Xterm {
     private textDecoder = new TextDecoder();
     private written = 0;
     private pending = 0;
+    private flowPaused = false;
+    private fitTimer?: number;
+    private desiredRenderer: RendererType = 'webgl';
+    private webglContextLost = false;
 
     public terminal: Terminal;
     private fitAddon = new FitAddon();
@@ -98,7 +107,7 @@ export class Xterm {
     private zmodemAddon?: ZmodemAddon;
 
     private socket?: WebSocket;
-    private token: string;
+    private token?: string;
     private opened = false;
     private title?: string;
     private titleFixed?: string;
@@ -108,7 +117,7 @@ export class Xterm {
     private reconnectTrigger?: () => void;
     private reconnectDisposables: IDisposable[] = [];
 
-    private writeFunc = (data: ArrayBuffer) => this.writeData(new Uint8Array(data));
+    private writeFunc = (data: Uint8Array) => this.writeData(data);
 
     constructor(
         private options: XtermOptions,
@@ -116,6 +125,10 @@ export class Xterm {
     ) {}
 
     dispose() {
+        if (this.fitTimer !== undefined) {
+            clearTimeout(this.fitTimer);
+            this.fitTimer = undefined;
+        }
         this.reconnectTrigger = undefined;
         for (const d of this.reconnectDisposables) {
             d.dispose();
@@ -187,11 +200,26 @@ export class Xterm {
 
     @bind
     public fit() {
+        if (this.fitTimer !== undefined) {
+            clearTimeout(this.fitTimer);
+            this.fitTimer = undefined;
+        }
         this.fitAddon.fit();
         if (this.terminal && this.terminal.cols < 30 && (this.terminal.options.fontSize || 13) > 10) {
             this.terminal.options.fontSize = Math.max(10, (this.terminal.options.fontSize || 13) - 1);
             this.fitAddon.fit();
         }
+    }
+
+    @bind
+    public scheduleFit(delayMs = 60) {
+        if (this.fitTimer !== undefined) {
+            clearTimeout(this.fitTimer);
+        }
+        this.fitTimer = window.setTimeout(() => {
+            this.fitTimer = undefined;
+            this.fit();
+        }, delayMs);
     }
 
     @bind
@@ -235,27 +263,38 @@ export class Xterm {
                 this.overlayAddon?.showOverlay('\u2702', 200);
             })
         );
-        register(addEventListener(window, 'resize', () => fitAddon.fit()));
+        register(addEventListener(window, 'resize', () => this.scheduleFit()));
+        register(addEventListener(document, 'visibilitychange', this.onVisibilityChange));
         register(addEventListener(window, 'beforeunload', this.onWindowUnload));
     }
 
     @bind
+    private onVisibilityChange() {
+        if (document.visibilityState === 'visible' && this.webglContextLost && this.desiredRenderer === 'webgl') {
+            this.webglContextLost = false;
+            this.setRendererType('webgl');
+        }
+    }
+
+    @bind
     public writeData(data: string | Uint8Array) {
-        const { terminal, textEncoder } = this;
+        const { terminal } = this;
         const { limit, highWater, lowWater } = this.options.flowControl;
 
         this.written += data.length;
         if (this.written > limit) {
             terminal.write(data, () => {
                 this.pending = Math.max(this.pending - 1, 0);
-                if (this.pending < lowWater) {
-                    this.socket?.send(textEncoder.encode(Command.RESUME));
+                if (this.flowPaused && this.pending < lowWater) {
+                    this.flowPaused = false;
+                    this.socket?.send(CMD_RESUME_BYTES);
                 }
             });
             this.pending++;
             this.written = 0;
-            if (this.pending > highWater) {
-                this.socket?.send(textEncoder.encode(Command.PAUSE));
+            if (!this.flowPaused && this.pending > highWater) {
+                this.flowPaused = true;
+                this.socket?.send(CMD_PAUSE_BYTES);
             }
         } else {
             terminal.write(data);
@@ -306,8 +345,12 @@ export class Xterm {
     private onSocketOpen() {
         console.log('[ttyd] websocket connection opened');
 
+        this.written = 0;
+        this.pending = 0;
+        this.flowPaused = false;
+
         const { textEncoder, terminal, overlayAddon } = this;
-        const msg = JSON.stringify({ AuthToken: this.token, columns: terminal.cols, rows: terminal.rows });
+        const msg = JSON.stringify({ AuthToken: this.token ?? '', columns: terminal.cols, rows: terminal.rows });
         this.socket?.send(textEncoder.encode(msg));
 
         if (this.opened) {
@@ -332,10 +375,19 @@ export class Xterm {
         overlayAddon.showOverlay('Connection Closed');
         this.dispose();
 
+        const reconnectNow = () => {
+            // Reuse cached token unless auth failed (1008 policy violation) or token wasn't fetched yet
+            if (this.token !== undefined && event.code !== 1008) {
+                connect();
+            } else {
+                refreshToken().then(connect);
+            }
+        };
+
         // 1000: CLOSE_NORMAL
         if (event.code !== 1000 && doReconnect) {
             overlayAddon.showOverlay('Reconnecting...');
-            refreshToken().then(connect);
+            reconnectNow();
         } else {
             const { terminal } = this;
             const triggerReconnect = () => {
@@ -346,7 +398,7 @@ export class Xterm {
                 }
                 this.reconnectDisposables.length = 0;
                 overlayAddon.showOverlay('Reconnecting...');
-                refreshToken().then(connect);
+                reconnectNow();
             };
             this.reconnectTrigger = triggerReconnect;
 
@@ -405,8 +457,8 @@ export class Xterm {
     private onSocketData(event: MessageEvent) {
         const { textDecoder } = this;
         const rawData = event.data as ArrayBuffer;
-        const cmd = String.fromCharCode(new Uint8Array(rawData)[0]);
-        const data = rawData.slice(1);
+        const cmd = String.fromCharCode(new Uint8Array(rawData, 0, 1)[0]);
+        const data = new Uint8Array(rawData, 1);
 
         switch (cmd) {
             case Command.OUTPUT:
@@ -432,7 +484,7 @@ export class Xterm {
     @bind
     private applyPreferences(prefs: Preferences) {
         const { terminal, fitAddon, register } = this;
-        if (prefs.enableZmodem || prefs.enableTrzsz) {
+        if (__ENABLE_EXTRAS__ && (prefs.enableZmodem || prefs.enableTrzsz)) {
             this.zmodemAddon = new ZmodemAddon({
                 zmodem: prefs.enableZmodem,
                 trzsz: prefs.enableTrzsz,
@@ -480,7 +532,7 @@ export class Xterm {
                     if (value) console.log(`[ttyd] trzsz drag init timeout: ${value}`);
                     break;
                 case 'enableSixel':
-                    if (value) {
+                    if (__ENABLE_EXTRAS__ && value) {
                         terminal.loadAddon(register(new ImageAddon()));
                         console.log('[ttyd] Sixel enabled');
                     }
@@ -536,6 +588,7 @@ export class Xterm {
     @bind
     private setRendererType(value: RendererType) {
         const { terminal } = this;
+        this.desiredRenderer = value;
         const disposeCanvasRenderer = () => {
             try {
                 this.canvasAddon?.dispose();
@@ -553,6 +606,10 @@ export class Xterm {
             this.webglAddon = undefined;
         };
         const enableCanvasRenderer = () => {
+            if (!__ENABLE_EXTRAS__) {
+                disposeWebglRenderer();
+                return;
+            }
             if (this.canvasAddon) return;
             this.canvasAddon = new CanvasAddon();
             disposeWebglRenderer();
@@ -570,12 +627,14 @@ export class Xterm {
             disposeCanvasRenderer();
             try {
                 this.webglAddon.onContextLoss(() => {
-                    this.webglAddon?.dispose();
+                    this.webglContextLost = true;
+                    disposeWebglRenderer();
                 });
                 terminal.loadAddon(this.webglAddon);
+                this.webglContextLost = false;
                 console.log('[ttyd] WebGL renderer loaded');
             } catch (e) {
-                console.log('[ttyd] WebGL renderer could not be loaded, falling back to canvas renderer', e);
+                console.log('[ttyd] WebGL renderer could not be loaded, falling back to dom renderer', e);
                 disposeWebglRenderer();
                 enableCanvasRenderer();
             }

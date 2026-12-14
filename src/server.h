@@ -37,6 +37,11 @@ struct pss_http {
   size_t len;
 };
 
+#define PTY_OUT_BUF_SIZE 65536
+#define PTY_COALESCE_THRESHOLD 32768
+#define PTY_COALESCE_WINDOW_MS 4
+#define PTY_COALESCE_DELAY_MS 2
+
 struct pss_tty {
   bool initialized;
   int initial_cmd_index;
@@ -52,7 +57,11 @@ struct pss_tty {
   size_t len;
 
   pty_process *process;
-  pty_buf_t *pty_buf;
+  unsigned char *out_buf;   // reusable buffer of size LWS_PRE + 1 + PTY_OUT_BUF_SIZE
+  size_t out_len;           // pending payload bytes at out_buf + LWS_PRE + 1
+  uv_timer_t *flush_timer;  // adaptive output coalescing timer
+  bool flush_timer_active;
+  uint64_t last_write_ms;
 
   int lws_close_status;
 };

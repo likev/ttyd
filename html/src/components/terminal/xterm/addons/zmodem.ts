@@ -37,12 +37,16 @@ export class ZmodemAddon implements ITerminalAddon {
         this.disposables.length = 0;
     }
 
-    consume(data: ArrayBuffer) {
+    consume(data: Uint8Array) {
         try {
+            const buf =
+                data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+                    ? (data.buffer as ArrayBuffer)
+                    : (data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer);
             if (this.options.trzsz) {
-                this.trzszFilter.processServerOutput(data);
+                this.trzszFilter.processServerOutput(buf);
             } else {
-                this.sentry.consume(data);
+                this.sentry.consume(buf);
             }
         } catch (e) {
             console.error('[ttyd] zmodem consume: ', e);
