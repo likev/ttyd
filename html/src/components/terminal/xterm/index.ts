@@ -143,6 +143,7 @@ export class Xterm {
     private wtReader?: ReadableStreamDefaultReader<Uint8Array>;
     private wtWriteChain: Promise<void> = Promise.resolve();
     private transportMode: 'wt' | 'ws' = 'ws';
+    private wtCompressed = false;
     private wtDisabled = false;
     private token?: string;
     private opened = false;
@@ -478,8 +479,6 @@ export class Xterm {
                 const msg = JSON.stringify({ columns: cols, rows: rows });
                 this.sendRaw(this.textEncoder.encode(Command.RESIZE_TERMINAL + msg));
                 if (this.resizeOverlay) overlayAddon.showOverlay(`${cols}x${rows}`, 300);
-                // Ensure WebGL/DOM canvas repaints cleanly after resize (prevents tmux/TUI artifacts)
-                terminal.refresh(0, Math.max(0, rows - 1));
             })
         );
         register(
@@ -709,8 +708,27 @@ export class Xterm {
     private async connectWebTransport(WTCtor: WebTransportCtor, wtUrl: string) {
         let wt: WebTransportLike | undefined;
         let timeoutId: number | undefined;
+        let decompressor: TransformStream<Uint8Array, Uint8Array> | undefined;
         try {
-            wt = new WTCtor(wtUrl);
+            const DS = (globalThis as unknown as {
+                DecompressionStream?: new (format: string) => TransformStream<Uint8Array, Uint8Array>;
+            }).DecompressionStream;
+            if (typeof DS === 'function') {
+                try {
+                    decompressor = new DS('deflate-raw');
+                } catch {
+                    decompressor = undefined;
+                }
+            }
+
+            let targetUrl = wtUrl;
+            if (decompressor) {
+                const u = new URL(wtUrl);
+                u.searchParams.set('compress', 'deflate');
+                targetUrl = u.toString();
+            }
+
+            wt = new WTCtor(targetUrl);
             await Promise.race([
                 wt.ready,
                 new Promise<never>((_, reject) => {
@@ -721,9 +739,11 @@ export class Xterm {
 
             const stream = await wt.createBidirectionalStream();
             this.transportMode = 'wt';
+            this.wtCompressed = Boolean(decompressor);
             this.wt = wt;
             this.wtWriter = stream.writable.getWriter();
-            this.wtReader = stream.readable.getReader();
+            const readable = decompressor ? stream.readable.pipeThrough(decompressor) : stream.readable;
+            this.wtReader = readable.getReader();
             this.wtWriteChain = Promise.resolve();
 
             const activeWt = wt;
@@ -809,7 +829,7 @@ export class Xterm {
     private onTransportOpen() {
         console.log(
             this.transportMode === 'wt'
-                ? '[ttyd] connected via WebTransport (HTTP/3)'
+                ? `[ttyd] connected via WebTransport (HTTP/3${this.wtCompressed ? ', deflate-raw' : ''})`
                 : '[ttyd] connected via WebSocket'
         );
 

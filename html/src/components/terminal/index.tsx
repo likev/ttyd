@@ -52,6 +52,7 @@ export class Terminal extends Component<Props, State> {
         if (typeof ResizeObserver !== 'undefined' && this.xtermContainer) {
             let lastW = Math.round(this.xtermContainer.clientWidth);
             let lastH = Math.round(this.xtermContainer.clientHeight);
+            let resizeRafId: number | null = null;
             const ro = new ResizeObserver(entries => {
                 const entry = entries[0];
                 if (!entry) return;
@@ -60,11 +61,19 @@ export class Terminal extends Component<Props, State> {
                 if (w > 0 && h > 0 && (w !== lastW || h !== lastH)) {
                     lastW = w;
                     lastH = h;
-                    this.xterm.scheduleFit(40);
+                    if (resizeRafId === null) {
+                        resizeRafId = requestAnimationFrame(() => {
+                            resizeRafId = null;
+                            this.xterm.fit();
+                        });
+                    }
                 }
             });
             ro.observe(this.xtermContainer);
-            this.unmountCleanups.push(() => ro.disconnect());
+            this.unmountCleanups.push(() => {
+                if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
+                ro.disconnect();
+            });
         }
 
         const isMobile = isMobileDevice();

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/flate"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -162,10 +163,17 @@ func dialUpstreamWS(ctx context.Context, upstreamBase string, r *http.Request) (
 		return nil, nil, err
 	}
 	if r.URL.RawQuery != "" {
-		if u.RawQuery != "" {
-			u.RawQuery += "&" + r.URL.RawQuery
-		} else {
-			u.RawQuery = r.URL.RawQuery
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err == nil {
+			q.Del("compress")
+			encoded := q.Encode()
+			if encoded != "" {
+				if u.RawQuery != "" {
+					u.RawQuery += "&" + encoded
+				} else {
+					u.RawQuery = encoded
+				}
+			}
 		}
 	}
 
@@ -223,7 +231,7 @@ func readFrame(r io.Reader, hdr []byte, buf *[]byte) ([]byte, error) {
 	return payload, nil
 }
 
-func bridgeSession(sess *webtransport.Session, ws *websocket.Conn, remote string) {
+func bridgeSession(sess *webtransport.Session, ws *websocket.Conn, remote string, compressOut bool) {
 	defer ws.Close()
 
 	ctx, cancel := context.WithTimeout(sess.Context(), streamWaitTime)
@@ -241,12 +249,29 @@ func bridgeSession(sess *webtransport.Session, ws *websocket.Conn, remote string
 		wsCode    = webtransport.SessionErrorCode(1000)
 		wsReason  = ""
 		wg        sync.WaitGroup
+		flateMu   sync.Mutex
+		flateW    *flate.Writer
 	)
+	if compressOut {
+		fw, err := flate.NewWriter(stream, flate.BestSpeed)
+		if err != nil {
+			log.Printf("[wt-bridge] %s flate init failed: %v", remote, err)
+			_ = sess.CloseWithError(1006, "flate init failed")
+			return
+		}
+		flateW = fw
+	}
 	finish := func(code webtransport.SessionErrorCode, reason string, drainStream bool) {
 		closeOnce.Do(func() {
 			wsCode = code
 			wsReason = reason
-			// Send graceful stream FIN first so buffered output bytes are delivered before CONNECTION_CLOSE
+			// Flush & close deflate stream and send graceful QUIC stream FIN before CONNECTION_CLOSE
+			flateMu.Lock()
+			if flateW != nil {
+				_ = flateW.Close()
+				flateW = nil
+			}
+			flateMu.Unlock()
 			_ = stream.Close()
 			_ = ws.WriteControl(
 				websocket.CloseMessage,
@@ -255,7 +280,6 @@ func bridgeSession(sess *webtransport.Session, ws *websocket.Conn, remote string
 			)
 			_ = ws.Close()
 			if drainStream {
-				// Brief grace period for in-flight QUIC stream frames to reach the client before closing session
 				select {
 				case <-sess.Context().Done():
 				case <-time.After(150 * time.Millisecond):
@@ -265,7 +289,7 @@ func bridgeSession(sess *webtransport.Session, ws *websocket.Conn, remote string
 		})
 	}
 
-	// Pump 1: WS (ttyd) -> WebTransport stream
+	// Pump 1: WS (ttyd) -> WebTransport stream (with optional stateful deflate-raw compression)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -288,7 +312,21 @@ func bridgeSession(sess *webtransport.Session, ws *websocket.Conn, remote string
 			if msgType != websocket.BinaryMessage && msgType != websocket.TextMessage {
 				continue
 			}
-			if err := writeFrame(stream, payload, &outBuf); err != nil {
+			if compressOut {
+				flateMu.Lock()
+				if flateW == nil {
+					flateMu.Unlock()
+					return
+				}
+				err = writeFrame(flateW, payload, &outBuf)
+				if err == nil {
+					err = flateW.Flush()
+				}
+				flateMu.Unlock()
+			} else {
+				err = writeFrame(stream, payload, &outBuf)
+			}
+			if err != nil {
 				finish(1006, "wt write failed", false)
 				return
 			}
@@ -389,9 +427,10 @@ func main() {
 			return
 		}
 
-		log.Printf("[wt-bridge] WT session opened from %s -> %s", r.RemoteAddr, *upstreamURL)
+		compressOut := r.URL.Query().Get("compress") == "deflate"
+		log.Printf("[wt-bridge] WT session opened from %s -> %s (compress=%v)", r.RemoteAddr, *upstreamURL, compressOut)
 		go func() {
-			bridgeSession(sess, wsConn, r.RemoteAddr)
+			bridgeSession(sess, wsConn, r.RemoteAddr, compressOut)
 			log.Printf("[wt-bridge] WT session closed from %s", r.RemoteAddr)
 		}()
 	}
