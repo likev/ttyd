@@ -8,6 +8,10 @@ import type { ClientOptions, FlowControl } from './terminal/xterm';
 const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 const path = window.location.pathname.replace(/[/]+$/, '');
 const wsUrl = [protocol, '//', window.location.host, path, '/ws', window.location.search].join('');
+const wtUrl =
+    window.location.protocol === 'https:'
+        ? ['https://', window.location.host, path, '/wt', window.location.search].join('')
+        : undefined;
 const tokenUrl = [window.location.protocol, '//', window.location.host, path, '/token'].join('');
 const clientOptions = {
     rendererType: 'webgl',
@@ -59,6 +63,7 @@ export class App extends Component {
             <Terminal
                 id="terminal-container"
                 wsUrl={wsUrl}
+                wtUrl={wtUrl}
                 tokenUrl={tokenUrl}
                 clientOptions={clientOptions}
                 termOptions={termOptions}

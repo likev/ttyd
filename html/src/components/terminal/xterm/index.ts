@@ -73,11 +73,31 @@ export interface FlowControl {
 
 export interface XtermOptions {
     wsUrl: string;
+    wtUrl?: string;
     tokenUrl: string;
     flowControl: FlowControl;
     clientOptions: ClientOptions;
     termOptions: ITerminalOptions;
 }
+
+interface WebTransportCloseInfo {
+    closeCode?: number;
+    reason?: string;
+}
+
+interface WebTransportBidiStream {
+    readable: ReadableStream<Uint8Array>;
+    writable: WritableStream<Uint8Array>;
+}
+
+interface WebTransportLike {
+    readonly ready: Promise<void>;
+    readonly closed: Promise<WebTransportCloseInfo>;
+    createBidirectionalStream(): Promise<WebTransportBidiStream>;
+    close(closeInfo?: WebTransportCloseInfo): void;
+}
+
+type WebTransportCtor = new (url: string) => WebTransportLike;
 
 function toDisposable(f: () => void): IDisposable {
     return { dispose: f };
@@ -116,6 +136,12 @@ export class Xterm {
     private zmodemAddon?: ZmodemAddon;
 
     private socket?: WebSocket;
+    private wt?: WebTransportLike;
+    private wtWriter?: WritableStreamDefaultWriter<Uint8Array>;
+    private wtReader?: ReadableStreamDefaultReader<Uint8Array>;
+    private wtWriteChain: Promise<void> = Promise.resolve();
+    private transportMode: 'wt' | 'ws' = 'ws';
+    private wtDisabled = false;
     private token?: string;
     private opened = false;
     private title?: string;
@@ -149,6 +175,7 @@ export class Xterm {
             clearTimeout(this.fitTimer);
             this.fitTimer = undefined;
         }
+        this.closeWebTransport();
         this.reconnectTrigger = undefined;
         for (const d of this.reconnectDisposables) {
             d.dispose();
@@ -187,12 +214,61 @@ export class Xterm {
     @bind
     private onWindowUnload(event: BeforeUnloadEvent) {
         event.preventDefault();
-        if (this.socket?.readyState === WebSocket.OPEN) {
+        if (this.isTransportOpen()) {
             const message = 'Close terminal? this will also terminate the command.';
             event.returnValue = message;
             return message;
         }
         return undefined;
+    }
+
+    private isTransportOpen(): boolean {
+        if (this.transportMode === 'wt') {
+            return Boolean(this.wt && this.wtWriter);
+        }
+        return this.socket?.readyState === WebSocket.OPEN;
+    }
+
+    private closeWebTransport() {
+        const wt = this.wt;
+        const reader = this.wtReader;
+        const writer = this.wtWriter;
+        this.wt = undefined;
+        this.wtReader = undefined;
+        this.wtWriter = undefined;
+        this.wtWriteChain = Promise.resolve();
+        try {
+            reader?.cancel().catch(() => {});
+        } catch {
+            // ignore
+        }
+        try {
+            writer?.close().catch(() => {});
+        } catch {
+            // ignore
+        }
+        try {
+            wt?.close();
+        } catch {
+            // ignore
+        }
+    }
+
+    private sendRaw(payload: Uint8Array) {
+        if (this.transportMode === 'wt') {
+            const writer = this.wtWriter;
+            if (!writer) return;
+            const framed = new Uint8Array(4 + payload.length);
+            const len = payload.length;
+            framed[0] = (len >>> 24) & 0xff;
+            framed[1] = (len >>> 16) & 0xff;
+            framed[2] = (len >>> 8) & 0xff;
+            framed[3] = len & 0xff;
+            framed.set(payload, 4);
+            this.wtWriteChain = this.wtWriteChain.then(() => writer.write(framed)).catch(() => {});
+            return;
+        }
+        this.socket?.send(payload);
     }
 
     @bind
@@ -382,7 +458,7 @@ export class Xterm {
         register(
             terminal.onResize(({ cols, rows }) => {
                 const msg = JSON.stringify({ columns: cols, rows: rows });
-                this.socket?.send(this.textEncoder.encode(Command.RESIZE_TERMINAL + msg));
+                this.sendRaw(this.textEncoder.encode(Command.RESIZE_TERMINAL + msg));
                 if (this.resizeOverlay) overlayAddon.showOverlay(`${cols}x${rows}`, 300);
             })
         );
@@ -479,14 +555,14 @@ export class Xterm {
                 this.pending = Math.max(this.pending - 1, 0);
                 if (this.flowPaused && this.pending < lowWater) {
                     this.flowPaused = false;
-                    this.socket?.send(CMD_RESUME_BYTES);
+                    this.sendRaw(CMD_RESUME_BYTES);
                 }
             });
             this.pending++;
             this.written = 0;
             if (!this.flowPaused && this.pending > highWater) {
                 this.flowPaused = true;
-                this.socket?.send(CMD_PAUSE_BYTES);
+                this.sendRaw(CMD_PAUSE_BYTES);
             }
         } else {
             terminal.write(data);
@@ -559,8 +635,8 @@ export class Xterm {
 
     @bind
     public sendData(data: string | Uint8Array) {
-        const { socket, textEncoder } = this;
-        if (socket?.readyState !== WebSocket.OPEN) {
+        const { textEncoder } = this;
+        if (!this.isTransportOpen()) {
             if (this.reconnectTrigger) {
                 const isEnter =
                     (typeof data === 'string' && (data === '\r' || data === '\n')) ||
@@ -576,17 +652,30 @@ export class Xterm {
             const payload = new Uint8Array(data.length * 3 + 1);
             payload[0] = Command.INPUT.charCodeAt(0);
             const stats = textEncoder.encodeInto(data, payload.subarray(1));
-            socket.send(payload.subarray(0, (stats.written as number) + 1));
+            this.sendRaw(payload.subarray(0, (stats.written as number) + 1));
         } else {
             const payload = new Uint8Array(data.length + 1);
             payload[0] = Command.INPUT.charCodeAt(0);
             payload.set(data, 1);
-            socket.send(payload);
+            this.sendRaw(payload);
         }
     }
 
     @bind
     public connect() {
+        const params = new URLSearchParams(window.location.search);
+        const forceWs = params.get('transport') === 'ws';
+        const WTCtor = (globalThis as unknown as { WebTransport?: WebTransportCtor }).WebTransport;
+
+        if (typeof WTCtor === 'function' && this.options.wtUrl && !forceWs && !this.wtDisabled) {
+            this.connectWebTransport(WTCtor, this.options.wtUrl);
+            return;
+        }
+        this.connectWebSocket();
+    }
+
+    private connectWebSocket() {
+        this.transportMode = 'ws';
         this.socket = new WebSocket(this.options.wsUrl, ['tty']);
         const { socket, register } = this;
 
@@ -597,9 +686,112 @@ export class Xterm {
         register(addEventListener(socket, 'error', () => (this.doReconnect = false)));
     }
 
+    private async connectWebTransport(WTCtor: WebTransportCtor, wtUrl: string) {
+        let wt: WebTransportLike | undefined;
+        let timeoutId: number | undefined;
+        try {
+            wt = new WTCtor(wtUrl);
+            await Promise.race([
+                wt.ready,
+                new Promise<never>((_, reject) => {
+                    timeoutId = window.setTimeout(() => reject(new Error('WebTransport handshake timeout')), 3000);
+                }),
+            ]);
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
+
+            const stream = await wt.createBidirectionalStream();
+            this.transportMode = 'wt';
+            this.wt = wt;
+            this.wtWriter = stream.writable.getWriter();
+            this.wtReader = stream.readable.getReader();
+            this.wtWriteChain = Promise.resolve();
+
+            const activeWt = wt;
+            activeWt.closed
+                .then(info => {
+                    if (this.wt === activeWt) {
+                        this.onTransportClose(info?.closeCode ?? 1006);
+                    }
+                })
+                .catch(() => {
+                    if (this.wt === activeWt) {
+                        this.onTransportClose(1006);
+                    }
+                });
+
+            this.onTransportOpen();
+            this.readWtLoop(this.wtReader, activeWt);
+        } catch (err) {
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
+            console.warn('[ttyd] WebTransport unavailable, falling back to WebSocket:', err);
+            try {
+                wt?.close();
+            } catch {
+                // ignore
+            }
+            this.wtDisabled = true;
+            this.connectWebSocket();
+        }
+    }
+
+    private async readWtLoop(reader: ReadableStreamDefaultReader<Uint8Array>, activeWt: WebTransportLike) {
+        let acc = new Uint8Array(65536);
+        let accLen = 0;
+
+        try {
+            while (this.wt === activeWt) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (!value || value.length === 0) continue;
+
+                if (accLen + value.length > acc.length) {
+                    let nextCap = acc.length * 2;
+                    while (nextCap < accLen + value.length) nextCap *= 2;
+                    const grown = new Uint8Array(nextCap);
+                    grown.set(acc.subarray(0, accLen), 0);
+                    acc = grown;
+                }
+                acc.set(value, accLen);
+                accLen += value.length;
+
+                let offset = 0;
+                while (accLen - offset >= 4) {
+                    const frameLen =
+                        ((acc[offset] << 24) | (acc[offset + 1] << 16) | (acc[offset + 2] << 8) | acc[offset + 3]) >>>
+                        0;
+                    if (accLen - offset < 4 + frameLen) break;
+                    // Copy frame payload out so acc can be safely reused/compacted
+                    const frame = acc.slice(offset + 4, offset + 4 + frameLen);
+                    offset += 4 + frameLen;
+                    this.onTransportData(frame);
+                }
+
+                if (offset > 0) {
+                    const remaining = accLen - offset;
+                    if (remaining > 0) {
+                        acc.copyWithin(0, offset, accLen);
+                    }
+                    accLen = remaining;
+                }
+            }
+        } catch (err) {
+            if (this.wt === activeWt) {
+                console.warn('[ttyd] WebTransport stream read ended:', err);
+            }
+        }
+    }
+
     @bind
     private onSocketOpen() {
-        console.log('[ttyd] websocket connection opened');
+        this.onTransportOpen();
+    }
+
+    private onTransportOpen() {
+        console.log(
+            this.transportMode === 'wt'
+                ? '[ttyd] connected via WebTransport (HTTP/3)'
+                : '[ttyd] connected via WebSocket'
+        );
 
         this.written = 0;
         this.pending = 0;
@@ -614,7 +806,7 @@ export class Xterm {
 
         const { textEncoder, terminal, overlayAddon } = this;
         const msg = JSON.stringify({ AuthToken: this.token ?? '', columns: terminal.cols, rows: terminal.rows });
-        this.socket?.send(textEncoder.encode(msg));
+        this.sendRaw(textEncoder.encode(msg));
 
         if (this.opened) {
             terminal.reset();
@@ -632,7 +824,12 @@ export class Xterm {
 
     @bind
     private onSocketClose(event: CloseEvent) {
-        console.log(`[ttyd] websocket connection closed with code: ${event.code}`);
+        this.onTransportClose(event.code);
+    }
+
+    private onTransportClose(code: number) {
+        const label = this.transportMode === 'wt' ? 'webtransport' : 'websocket';
+        console.log(`[ttyd] ${label} connection closed with code: ${code}`);
 
         const { refreshToken, connect, doReconnect, overlayAddon } = this;
         overlayAddon.showOverlay('Connection Closed');
@@ -640,7 +837,7 @@ export class Xterm {
 
         const reconnectNow = () => {
             // Reuse cached token unless auth failed (1008 policy violation) or token wasn't fetched yet
-            if (this.token !== undefined && event.code !== 1008) {
+            if (this.token !== undefined && code !== 1008) {
                 connect();
             } else {
                 refreshToken().then(connect);
@@ -648,7 +845,7 @@ export class Xterm {
         };
 
         // 1000: CLOSE_NORMAL
-        if (event.code !== 1000 && doReconnect) {
+        if (code !== 1000 && doReconnect) {
             overlayAddon.showOverlay('Reconnecting...');
             reconnectNow();
         } else {
@@ -718,10 +915,14 @@ export class Xterm {
 
     @bind
     private onSocketData(event: MessageEvent) {
+        this.onTransportData(new Uint8Array(event.data as ArrayBuffer));
+    }
+
+    private onTransportData(raw: Uint8Array) {
+        if (raw.length === 0) return;
         const { textDecoder } = this;
-        const rawData = event.data as ArrayBuffer;
-        const cmd = String.fromCharCode(new Uint8Array(rawData, 0, 1)[0]);
-        const data = new Uint8Array(rawData, 1);
+        const cmd = String.fromCharCode(raw[0]);
+        const data = raw.subarray(1);
 
         switch (cmd) {
             case Command.OUTPUT:
