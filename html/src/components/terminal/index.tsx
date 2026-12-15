@@ -247,9 +247,19 @@ export class Terminal extends Component<Props, State> {
                 this.container.removeEventListener('touchcancel', onTouchEnd);
             });
 
+            // Sync app height to actual mobile visualViewport (handles dynamic URL bar & native keyboard)
+            const syncViewportHeight = () => {
+                const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+                if (h > 0) {
+                    document.documentElement.style.setProperty('--app-height', `${Math.round(h)}px`);
+                }
+            };
+            syncViewportHeight();
+
             // Orientation change handling
             const onOrientationChange = () => {
                 setTimeout(() => {
+                    syncViewportHeight();
                     this.xterm.fit();
                 }, 300);
             };
@@ -261,14 +271,17 @@ export class Terminal extends Component<Props, State> {
                 screen.orientation?.removeEventListener('change', onOrientationChange);
             });
 
-            // VisualViewport resize listener for software keyboard appearances
+            // VisualViewport resize listener for software keyboard & mobile address bar changes
             if (window.visualViewport) {
                 const onVisualViewportResize = () => {
+                    syncViewportHeight();
                     this.xterm.scheduleFit();
                 };
                 window.visualViewport.addEventListener('resize', onVisualViewportResize);
+                window.visualViewport.addEventListener('scroll', onVisualViewportResize);
                 this.unmountCleanups.push(() => {
                     window.visualViewport?.removeEventListener('resize', onVisualViewportResize);
+                    window.visualViewport?.removeEventListener('scroll', onVisualViewportResize);
                 });
             }
         }
@@ -296,7 +309,18 @@ export class Terminal extends Component<Props, State> {
             textarea.blur();
         }
         this.setState({ showKeyboard: true }, () => {
+            this.syncKeyboardHeight();
             this.xterm.fit();
+        });
+    }
+
+    private syncKeyboardHeight() {
+        requestAnimationFrame(() => {
+            const kbd = document.querySelector('.virtual-keyboard-container') as HTMLElement | null;
+            if (kbd && kbd.offsetHeight > 0) {
+                document.documentElement.style.setProperty('--kbd-actual-height', `${kbd.offsetHeight}px`);
+                this.xterm.fit();
+            }
         });
     }
 
@@ -310,8 +334,8 @@ export class Terminal extends Component<Props, State> {
                     showKeyboard
                         ? {
                               height: nativeKeyboardActive
-                                  ? 'calc(100% - var(--kbd-collapsed-height))'
-                                  : 'calc(100% - var(--kbd-total-height))',
+                                  ? 'calc(100% - var(--kbd-actual-height, var(--kbd-collapsed-height)))'
+                                  : 'calc(100% - var(--kbd-actual-height, var(--kbd-total-height)))',
                           }
                         : {}
                 }
@@ -336,6 +360,7 @@ export class Terminal extends Component<Props, State> {
                                 textarea.blur();
                             }
                             this.setState({ showKeyboard: false, nativeKeyboardActive: false }, () => {
+                                document.documentElement.style.removeProperty('--kbd-actual-height');
                                 this.xterm.fit();
                             });
                         }}
@@ -379,6 +404,7 @@ export class Terminal extends Component<Props, State> {
                 textarea.setAttribute('inputmode', 'text');
                 textarea.focus();
                 this.setState({ nativeKeyboardActive: true }, () => {
+                    this.syncKeyboardHeight();
                     this.xterm.fit();
                 });
             } else {
@@ -386,6 +412,7 @@ export class Terminal extends Component<Props, State> {
                 textarea.blur();
                 textarea.focus();
                 this.setState({ nativeKeyboardActive: false }, () => {
+                    this.syncKeyboardHeight();
                     this.xterm.fit();
                 });
             }

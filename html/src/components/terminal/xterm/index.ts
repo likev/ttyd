@@ -278,7 +278,12 @@ export class Xterm {
             if ((this.options.termOptions.fontSize || 13) < mobileSize) {
                 this.options.termOptions.fontSize = mobileSize;
             }
+            // Reclaim xterm 6 FitAddon's 14px desktop scrollbar gutter on mobile
+            if (!this.options.termOptions.overviewRuler) {
+                this.options.termOptions.overviewRuler = { width: 1 };
+            }
         }
+        this.syncThemeBackground(this.options.termOptions.theme?.background);
         this.terminal = new Terminal(this.options.termOptions);
         const { terminal, fitAddon, overlayAddon } = this;
         window.term = terminal as TtydTerminal;
@@ -293,6 +298,14 @@ export class Xterm {
 
         terminal.open(parent);
         this.fit();
+        requestAnimationFrame(() => this.fit());
+    }
+
+    private syncThemeBackground(bg?: string) {
+        if (!bg) return;
+        document.documentElement.style.setProperty('--term-bg', bg);
+        const meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', bg);
     }
 
     @bind
@@ -1043,6 +1056,9 @@ export class Xterm {
                     } else {
                         terminal.options[key] = value;
                     }
+                    if (key === 'theme' && value && typeof value === 'object' && 'background' in value) {
+                        this.syncThemeBackground((value as { background?: string }).background);
+                    }
                     if (key.indexOf('font') === 0) fitAddon.fit();
                     break;
             }
@@ -1097,6 +1113,8 @@ export class Xterm {
                 terminal.loadAddon(this.webglAddon);
                 this.webglContextLost = false;
                 console.log('[ttyd] WebGL renderer loaded');
+                // Re-fit after switching to WebGL in case cell metrics differ from DOM renderer
+                requestAnimationFrame(() => this.fit());
             } catch (e) {
                 console.log('[ttyd] WebGL renderer could not be loaded, falling back to dom renderer', e);
                 disposeWebglRenderer();
