@@ -39,8 +39,8 @@ struct pss_http {
 
 #define PTY_OUT_BUF_SIZE 65536
 #define PTY_COALESCE_THRESHOLD 32768
-#define PTY_COALESCE_WINDOW_MS 4
-#define PTY_COALESCE_DELAY_MS 2
+#define PTY_COALESCE_WINDOW_MS 8
+#define PTY_COALESCE_DELAY_MS 4
 
 struct pss_tty {
   bool initialized;

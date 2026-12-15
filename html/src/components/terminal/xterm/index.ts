@@ -95,6 +95,10 @@ export class Xterm {
     private written = 0;
     private pending = 0;
     private flowPaused = false;
+    private writeQueue: Uint8Array[] = [];
+    private writeQueueBytes = 0;
+    private writeRafId?: number;
+    private lastWriteFlush = 0;
     private fitTimer?: number;
     private desiredRenderer: RendererType = 'webgl';
     private webglContextLost = false;
@@ -125,6 +129,12 @@ export class Xterm {
     ) {}
 
     dispose() {
+        if (this.writeRafId !== undefined) {
+            cancelAnimationFrame(this.writeRafId);
+            this.writeRafId = undefined;
+        }
+        this.writeQueue.length = 0;
+        this.writeQueueBytes = 0;
         if (this.fitTimer !== undefined) {
             clearTimeout(this.fitTimer);
             this.fitTimer = undefined;
@@ -235,7 +245,7 @@ export class Xterm {
 
     @bind
     private initListeners() {
-        const { terminal, fitAddon, overlayAddon, register, sendData } = this;
+        const { terminal, overlayAddon, register, sendData } = this;
         register(
             terminal.onTitleChange(data => {
                 if (data && data !== '' && !this.titleFixed) {
@@ -254,13 +264,34 @@ export class Xterm {
         );
         register(
             terminal.onSelectionChange(() => {
-                if (this.terminal.getSelection() === '') return;
+                const selection = this.terminal.getSelection();
+                if (!selection) return;
+                this.copyToClipboard(selection, true).then(ok => {
+                    if (ok) this.overlayAddon?.showOverlay('\u2702', 200);
+                });
+            })
+        );
+        register(
+            terminal.parser.registerOscHandler(52, data => {
+                const idx = data.indexOf(';');
+                if (idx === -1) return false;
+                const payload = data.slice(idx + 1);
+                // Never answer clipboard read queries ('?') for security
+                if (!payload || payload === '?') return true;
                 try {
-                    document.execCommand('copy');
+                    const binary = atob(payload);
+                    const bytes = new Uint8Array(binary.length);
+                    for (let i = 0; i < binary.length; i++) {
+                        bytes[i] = binary.charCodeAt(i);
+                    }
+                    const text = this.textDecoder.decode(bytes);
+                    this.copyToClipboard(text, false).then(ok => {
+                        if (ok) this.overlayAddon?.showOverlay('\u2702', 200);
+                    });
                 } catch (e) {
-                    return;
+                    console.warn('[ttyd] failed to decode OSC 52 clipboard payload', e);
                 }
-                this.overlayAddon?.showOverlay('\u2702', 200);
+                return true;
             })
         );
         register(addEventListener(window, 'resize', () => this.scheduleFit()));
@@ -269,15 +300,52 @@ export class Xterm {
     }
 
     @bind
-    private onVisibilityChange() {
-        if (document.visibilityState === 'visible' && this.webglContextLost && this.desiredRenderer === 'webgl') {
-            this.webglContextLost = false;
-            this.setRendererType('webgl');
+    private async copyToClipboard(text: string, allowSelectionFallback: boolean): Promise<boolean> {
+        if (navigator.clipboard?.writeText) {
+            try {
+                await navigator.clipboard.writeText(text);
+                return true;
+            } catch {
+                // Fall through to execCommand fallback
+            }
+        }
+        if (allowSelectionFallback) {
+            try {
+                return document.execCommand('copy');
+            } catch {
+                return false;
+            }
+        }
+        try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            return ok;
+        } catch {
+            return false;
         }
     }
 
     @bind
-    public writeData(data: string | Uint8Array) {
+    private onVisibilityChange() {
+        if (document.visibilityState === 'visible') {
+            if (this.writeQueue.length > 0) {
+                this.flushWriteQueue();
+            }
+            if (this.webglContextLost && this.desiredRenderer === 'webgl') {
+                this.webglContextLost = false;
+                this.setRendererType('webgl');
+            }
+        }
+    }
+
+    @bind
+    private flushWrite(data: string | Uint8Array) {
         const { terminal } = this;
         const { limit, highWater, lowWater } = this.options.flowControl;
 
@@ -298,6 +366,70 @@ export class Xterm {
             }
         } else {
             terminal.write(data);
+        }
+    }
+
+    @bind
+    private flushWriteQueue() {
+        if (this.writeRafId !== undefined) {
+            cancelAnimationFrame(this.writeRafId);
+            this.writeRafId = undefined;
+        }
+        const count = this.writeQueue.length;
+        if (count === 0) return;
+
+        this.lastWriteFlush = performance.now();
+        if (count === 1) {
+            const single = this.writeQueue[0];
+            this.writeQueue.length = 0;
+            this.writeQueueBytes = 0;
+            this.flushWrite(single);
+            return;
+        }
+
+        const merged = new Uint8Array(this.writeQueueBytes);
+        let offset = 0;
+        for (let i = 0; i < count; i++) {
+            const chunk = this.writeQueue[i];
+            merged.set(chunk, offset);
+            offset += chunk.length;
+        }
+        this.writeQueue.length = 0;
+        this.writeQueueBytes = 0;
+        this.flushWrite(merged);
+    }
+
+    @bind
+    public writeData(data: string | Uint8Array) {
+        if (typeof data === 'string') {
+            this.flushWriteQueue();
+            this.flushWrite(data);
+            return;
+        }
+        if (data.length === 0) return;
+
+        // When hidden, rAF is paused by browsers; flush directly so flow control stays active
+        if (document.hidden) {
+            this.flushWriteQueue();
+            this.flushWrite(data);
+            return;
+        }
+
+        // Flush immediately on idle (>=16ms since last flush) for 0ms interactive typing echo;
+        // batch rapid bursts (e.g. AI streaming / spinners) into one terminal.write per animation frame.
+        const now = performance.now();
+        if (this.writeQueue.length === 0 && now - this.lastWriteFlush >= 16) {
+            this.lastWriteFlush = now;
+            this.flushWrite(data);
+            return;
+        }
+
+        this.writeQueue.push(data);
+        this.writeQueueBytes += data.length;
+        if (this.writeQueueBytes >= 65536) {
+            this.flushWriteQueue();
+        } else if (this.writeRafId === undefined) {
+            this.writeRafId = requestAnimationFrame(this.flushWriteQueue);
         }
     }
 
@@ -348,6 +480,13 @@ export class Xterm {
         this.written = 0;
         this.pending = 0;
         this.flowPaused = false;
+        this.lastWriteFlush = 0;
+        if (this.writeRafId !== undefined) {
+            cancelAnimationFrame(this.writeRafId);
+            this.writeRafId = undefined;
+        }
+        this.writeQueue.length = 0;
+        this.writeQueueBytes = 0;
 
         const { textEncoder, terminal, overlayAddon } = this;
         const msg = JSON.stringify({ AuthToken: this.token ?? '', columns: terminal.cols, rows: terminal.rows });
