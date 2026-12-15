@@ -99,6 +99,11 @@ export class Xterm {
     private writeQueueBytes = 0;
     private writeRafId?: number;
     private lastWriteFlush = 0;
+    private syntheticWheels = new WeakSet<WheelEvent>();
+    private wheelAccumY = 0;
+    private wheelLastSent = 0;
+    private wheelRafId?: number;
+    private wheelLastPos = { clientX: 0, clientY: 0, altKey: false };
     private fitTimer?: number;
     private desiredRenderer: RendererType = 'webgl';
     private webglContextLost = false;
@@ -133,6 +138,11 @@ export class Xterm {
             cancelAnimationFrame(this.writeRafId);
             this.writeRafId = undefined;
         }
+        if (this.wheelRafId !== undefined) {
+            cancelAnimationFrame(this.wheelRafId);
+            this.wheelRafId = undefined;
+        }
+        this.wheelAccumY = 0;
         this.writeQueue.length = 0;
         this.writeQueueBytes = 0;
         if (this.fitTimer !== undefined) {
@@ -203,9 +213,123 @@ export class Xterm {
         terminal.loadAddon(fitAddon);
         terminal.loadAddon(overlayAddon);
         terminal.loadAddon(new WebLinksAddon());
+        terminal.attachCustomWheelEventHandler(this.onCustomWheel);
 
         terminal.open(parent);
         this.fit();
+    }
+
+    @bind
+    public isAlternateOrMouseActive(): boolean {
+        if (!this.terminal) return false;
+        return this.terminal.modes.mouseTrackingMode !== 'none' || this.terminal.buffer.active.type === 'alternate';
+    }
+
+    @bind
+    public sendScrollStep(
+        direction: -1 | 1,
+        clientX: number,
+        clientY: number,
+        mods?: { altKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }
+    ) {
+        const { terminal } = this;
+        if (!terminal) return;
+
+        if (terminal.modes.mouseTrackingMode !== 'none' && terminal.element) {
+            const ev = new WheelEvent('wheel', {
+                deltaY: direction,
+                deltaMode: WheelEvent.DOM_DELTA_LINE,
+                clientX,
+                clientY,
+                altKey: Boolean(mods?.altKey),
+                ctrlKey: Boolean(mods?.ctrlKey),
+                shiftKey: Boolean(mods?.shiftKey),
+                bubbles: true,
+                cancelable: true,
+            });
+            this.syntheticWheels.add(ev);
+            terminal.element.dispatchEvent(ev);
+            return;
+        }
+
+        if (terminal.buffer.active.type === 'alternate') {
+            const appCursor = terminal.modes.applicationCursorKeysMode;
+            const seq = direction < 0 ? (appCursor ? '\x1bOA' : '\x1b[A') : appCursor ? '\x1bOB' : '\x1b[B';
+            this.sendData(seq);
+        }
+    }
+
+    @bind
+    private flushCoalescedWheel() {
+        this.wheelRafId = undefined;
+        const STEP_PX = 40;
+        const CADENCE_MS = 32;
+        if (Math.abs(this.wheelAccumY) < STEP_PX) return;
+
+        const now = performance.now();
+        if (now - this.wheelLastSent < CADENCE_MS) {
+            this.wheelRafId = requestAnimationFrame(this.flushCoalescedWheel);
+            return;
+        }
+
+        const dir: -1 | 1 = this.wheelAccumY < 0 ? -1 : 1;
+        const steps = Math.min(2, Math.floor(Math.abs(this.wheelAccumY) / STEP_PX));
+        this.wheelAccumY -= dir * steps * STEP_PX;
+        // Clamp runaway trackpad momentum so tmux isn't flooded with delayed ticks
+        if (Math.abs(this.wheelAccumY) > STEP_PX * 3) {
+            this.wheelAccumY = dir * STEP_PX * 3;
+        }
+        this.wheelLastSent = now;
+
+        const { clientX, clientY, altKey } = this.wheelLastPos;
+        for (let i = 0; i < steps; i++) {
+            this.sendScrollStep(dir, clientX, clientY, { altKey });
+        }
+
+        if (Math.abs(this.wheelAccumY) >= STEP_PX) {
+            this.wheelRafId = requestAnimationFrame(this.flushCoalescedWheel);
+        }
+    }
+
+    @bind
+    private onCustomWheel(e: WheelEvent): boolean {
+        if (this.syntheticWheels.has(e)) return true;
+        if (!this.terminal || this.terminal.modes.mouseTrackingMode === 'none') return true;
+        if (e.ctrlKey || e.shiftKey || e.deltaY === 0) return true;
+
+        const STEP_PX = 40;
+        const CADENCE_MS = 32;
+        const px =
+            e.deltaMode === WheelEvent.DOM_DELTA_LINE
+                ? e.deltaY * 24
+                : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
+                  ? e.deltaY * 400
+                  : e.deltaY;
+
+        // Reset remainder on direction reversal for instant responsiveness
+        if ((this.wheelAccumY > 0 && px < 0) || (this.wheelAccumY < 0 && px > 0)) {
+            this.wheelAccumY = 0;
+        }
+
+        this.wheelAccumY += px;
+        this.wheelLastPos = { clientX: e.clientX, clientY: e.clientY, altKey: e.altKey };
+
+        const now = performance.now();
+        if (now - this.wheelLastSent >= CADENCE_MS && Math.abs(this.wheelAccumY) >= STEP_PX) {
+            const dir: -1 | 1 = this.wheelAccumY < 0 ? -1 : 1;
+            this.wheelAccumY -= dir * STEP_PX;
+            this.wheelLastSent = now;
+            if (Math.abs(this.wheelAccumY) >= STEP_PX && this.wheelRafId === undefined) {
+                this.wheelRafId = requestAnimationFrame(this.flushCoalescedWheel);
+            }
+            return true;
+        }
+
+        e.preventDefault();
+        if (Math.abs(this.wheelAccumY) >= STEP_PX && this.wheelRafId === undefined) {
+            this.wheelRafId = requestAnimationFrame(this.flushCoalescedWheel);
+        }
+        return false;
     }
 
     @bind

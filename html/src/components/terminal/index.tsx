@@ -65,11 +65,56 @@ export class Terminal extends Component<Props, State> {
                 textarea.setAttribute('inputmode', 'none');
             }
 
-            // Tap-to-focus, Long-press paste, and 2-finger pinch font zoom touch handlers
+            // Tap-to-focus, Long-press paste, 1-finger tmux/alt-screen swipe scroll, and 2-finger pinch zoom
             let longPressTimer: number | null = null;
             let touchStartX = 0;
             let touchStartY = 0;
+            let touchLastY = 0;
+            let touchLastX = 0;
+            let touchScrollAccumY = 0;
+            let touchScrolling = false;
+            let touchScrollRafId: number | null = null;
+            let touchScrollLastSent = 0;
             let initialPinchDist = 0;
+
+            const TOUCH_SCROLL_STEP_PX = 28;
+            const TOUCH_SCROLL_CADENCE_MS = 32;
+
+            const flushTouchScroll = () => {
+                touchScrollRafId = null;
+                if (Math.abs(touchScrollAccumY) < TOUCH_SCROLL_STEP_PX) return;
+
+                const now = performance.now();
+                if (now - touchScrollLastSent < TOUCH_SCROLL_CADENCE_MS) {
+                    touchScrollRafId = requestAnimationFrame(flushTouchScroll);
+                    return;
+                }
+
+                const dir: -1 | 1 = touchScrollAccumY < 0 ? -1 : 1;
+                const steps = Math.min(2, Math.floor(Math.abs(touchScrollAccumY) / TOUCH_SCROLL_STEP_PX));
+                touchScrollAccumY -= dir * steps * TOUCH_SCROLL_STEP_PX;
+                if (Math.abs(touchScrollAccumY) > TOUCH_SCROLL_STEP_PX * 3) {
+                    touchScrollAccumY = dir * TOUCH_SCROLL_STEP_PX * 3;
+                }
+                touchScrollLastSent = now;
+
+                for (let i = 0; i < steps; i++) {
+                    this.xterm.sendScrollStep(dir, touchLastX, touchLastY);
+                }
+
+                if (Math.abs(touchScrollAccumY) >= TOUCH_SCROLL_STEP_PX) {
+                    touchScrollRafId = requestAnimationFrame(flushTouchScroll);
+                }
+            };
+
+            const resetTouchScroll = () => {
+                touchScrolling = false;
+                touchScrollAccumY = 0;
+                if (touchScrollRafId !== null) {
+                    cancelAnimationFrame(touchScrollRafId);
+                    touchScrollRafId = null;
+                }
+            };
 
             const onTouchStart = (e: TouchEvent) => {
                 const target = e.target as HTMLElement;
@@ -82,6 +127,7 @@ export class Terminal extends Component<Props, State> {
                         clearTimeout(longPressTimer);
                         longPressTimer = null;
                     }
+                    resetTouchScroll();
                     initialPinchDist = Math.hypot(
                         e.touches[0].clientX - e.touches[1].clientX,
                         e.touches[0].clientY - e.touches[1].clientY
@@ -92,6 +138,9 @@ export class Terminal extends Component<Props, State> {
                 if (e.touches.length === 1) {
                     touchStartX = e.touches[0].clientX;
                     touchStartY = e.touches[0].clientY;
+                    touchLastX = touchStartX;
+                    touchLastY = touchStartY;
+                    resetTouchScroll();
 
                     // Tap to focus helper textarea without auto-showing virtual keyboard (only when virtual keyboard is not open)
                     if (!this.state.showKeyboard && textarea && document.activeElement !== textarea) {
@@ -141,12 +190,38 @@ export class Terminal extends Component<Props, State> {
                     return;
                 }
 
-                if (longPressTimer !== null && e.touches.length === 1) {
-                    const diffX = Math.abs(e.touches[0].clientX - touchStartX);
-                    const diffY = Math.abs(e.touches[0].clientY - touchStartY);
-                    if (diffX > 10 || diffY > 10) {
+                if (e.touches.length === 1) {
+                    const curX = e.touches[0].clientX;
+                    const curY = e.touches[0].clientY;
+                    const diffX = Math.abs(curX - touchStartX);
+                    const diffY = Math.abs(curY - touchStartY);
+
+                    if (longPressTimer !== null && (diffX > 10 || diffY > 10)) {
                         clearTimeout(longPressTimer);
                         longPressTimer = null;
+                    }
+
+                    if (!touchScrolling && diffY > 10 && diffY > diffX && this.xterm.isAlternateOrMouseActive()) {
+                        touchScrolling = true;
+                        touchLastY = curY;
+                        touchLastX = curX;
+                    }
+
+                    if (touchScrolling) {
+                        e.preventDefault();
+                        // Natural touch direction: dragging finger down pulls older output down (scroll up / negative delta)
+                        const deltaY = touchLastY - curY;
+                        touchLastY = curY;
+                        touchLastX = curX;
+
+                        if ((touchScrollAccumY > 0 && deltaY < 0) || (touchScrollAccumY < 0 && deltaY > 0)) {
+                            touchScrollAccumY = 0;
+                        }
+                        touchScrollAccumY += deltaY;
+
+                        if (Math.abs(touchScrollAccumY) >= TOUCH_SCROLL_STEP_PX && touchScrollRafId === null) {
+                            flushTouchScroll();
+                        }
                     }
                 }
             };
@@ -156,16 +231,20 @@ export class Terminal extends Component<Props, State> {
                     clearTimeout(longPressTimer);
                     longPressTimer = null;
                 }
+                resetTouchScroll();
                 initialPinchDist = 0;
             };
 
             this.container.addEventListener('touchstart', onTouchStart, { passive: true });
-            this.container.addEventListener('touchmove', onTouchMove, { passive: true });
+            this.container.addEventListener('touchmove', onTouchMove, { passive: false });
             this.container.addEventListener('touchend', onTouchEnd, { passive: true });
+            this.container.addEventListener('touchcancel', onTouchEnd, { passive: true });
             this.unmountCleanups.push(() => {
+                resetTouchScroll();
                 this.container.removeEventListener('touchstart', onTouchStart);
                 this.container.removeEventListener('touchmove', onTouchMove);
                 this.container.removeEventListener('touchend', onTouchEnd);
+                this.container.removeEventListener('touchcancel', onTouchEnd);
             });
 
             // Orientation change handling
