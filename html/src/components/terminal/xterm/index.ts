@@ -125,6 +125,8 @@ export class Xterm {
     private wheelRafId?: number;
     private wheelLastPos = { clientX: 0, clientY: 0, altKey: false };
     private fitTimer?: number;
+    private lastSentCols = 0;
+    private lastSentRows = 0;
     private desiredRenderer: RendererType = 'webgl';
     private webglContextLost = false;
 
@@ -470,9 +472,14 @@ export class Xterm {
         register(terminal.onBinary(data => sendData(Uint8Array.from(data, v => v.charCodeAt(0)))));
         register(
             terminal.onResize(({ cols, rows }) => {
+                if (cols === this.lastSentCols && rows === this.lastSentRows) return;
+                this.lastSentCols = cols;
+                this.lastSentRows = rows;
                 const msg = JSON.stringify({ columns: cols, rows: rows });
                 this.sendRaw(this.textEncoder.encode(Command.RESIZE_TERMINAL + msg));
                 if (this.resizeOverlay) overlayAddon.showOverlay(`${cols}x${rows}`, 300);
+                // Ensure WebGL/DOM canvas repaints cleanly after resize (prevents tmux/TUI artifacts)
+                terminal.refresh(0, Math.max(0, rows - 1));
             })
         );
         register(
@@ -818,6 +825,8 @@ export class Xterm {
         this.writeQueueBytes = 0;
 
         const { textEncoder, terminal, overlayAddon } = this;
+        this.lastSentCols = terminal.cols;
+        this.lastSentRows = terminal.rows;
         const msg = JSON.stringify({ AuthToken: this.token ?? '', columns: terminal.cols, rows: terminal.rows });
         this.sendRaw(textEncoder.encode(msg));
 

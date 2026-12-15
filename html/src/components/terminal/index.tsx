@@ -18,6 +18,7 @@ interface State {
 
 export class Terminal extends Component<Props, State> {
     private container: HTMLElement;
+    private xtermContainer: HTMLElement;
     private xterm: Xterm;
     private unmountCleanups: Array<() => void> = [];
 
@@ -42,9 +43,29 @@ export class Terminal extends Component<Props, State> {
 
     async componentDidMount() {
         const tokenPromise = this.xterm.refreshToken();
-        this.xterm.open(this.container);
+        this.xterm.open(this.xtermContainer);
         await tokenPromise;
         this.xterm.connect();
+
+        // Single authoritative ResizeObserver on the dedicated flex xterm-host:
+        // handles keyboard open/close, layout mode switches, safe-area & viewport changes in one clean resize.
+        if (typeof ResizeObserver !== 'undefined' && this.xtermContainer) {
+            let lastW = Math.round(this.xtermContainer.clientWidth);
+            let lastH = Math.round(this.xtermContainer.clientHeight);
+            const ro = new ResizeObserver(entries => {
+                const entry = entries[0];
+                if (!entry) return;
+                const w = Math.round(entry.contentRect.width);
+                const h = Math.round(entry.contentRect.height);
+                if (w > 0 && h > 0 && (w !== lastW || h !== lastH)) {
+                    lastW = w;
+                    lastH = h;
+                    this.xterm.scheduleFit(40);
+                }
+            });
+            ro.observe(this.xtermContainer);
+            this.unmountCleanups.push(() => ro.disconnect());
+        }
 
         const isMobile = isMobileDevice();
         if (isMobile) {
@@ -275,7 +296,7 @@ export class Terminal extends Component<Props, State> {
             if (window.visualViewport) {
                 const onVisualViewportResize = () => {
                     syncViewportHeight();
-                    this.xterm.scheduleFit();
+                    // ResizeObserver on xtermContainer handles the actual fit once flex layout updates
                 };
                 window.visualViewport.addEventListener('resize', onVisualViewportResize);
                 window.visualViewport.addEventListener('scroll', onVisualViewportResize);
@@ -303,43 +324,20 @@ export class Terminal extends Component<Props, State> {
 
     @bind
     openKeyboard() {
-        const textarea = this.container?.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement;
+        const textarea = this.xtermContainer?.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement;
         if (textarea) {
             textarea.setAttribute('inputmode', 'none');
             textarea.blur();
         }
-        this.setState({ showKeyboard: true }, () => {
-            this.syncKeyboardHeight();
-            this.xterm.fit();
-        });
-    }
-
-    private syncKeyboardHeight() {
-        requestAnimationFrame(() => {
-            const kbd = document.querySelector('.virtual-keyboard-container') as HTMLElement | null;
-            if (kbd && kbd.offsetHeight > 0) {
-                document.documentElement.style.setProperty('--kbd-actual-height', `${kbd.offsetHeight}px`);
-                this.xterm.fit();
-            }
-        });
+        // Flex layout + ResizeObserver on xtermContainer performs one single atomic fit()
+        this.setState({ showKeyboard: true });
     }
 
     render({ id }: Props, { modal, showKeyboard, nativeKeyboardActive }: State) {
         const isMobile = isMobileDevice();
         return (
-            <div
-                id={id}
-                ref={c => (this.container = c as HTMLElement)}
-                style={
-                    showKeyboard
-                        ? {
-                              height: nativeKeyboardActive
-                                  ? 'calc(100% - var(--kbd-actual-height, var(--kbd-collapsed-height)))'
-                                  : 'calc(100% - var(--kbd-actual-height, var(--kbd-total-height)))',
-                          }
-                        : {}
-                }
-            >
+            <div id={id} ref={c => (this.container = c as HTMLElement)}>
+                <div class="xterm-host" ref={c => (this.xtermContainer = c as HTMLElement)} />
                 <Modal show={modal}>
                     <label class="file-label">
                         <input onChange={this.sendFile} class="file-input" type="file" multiple />
@@ -352,17 +350,14 @@ export class Terminal extends Component<Props, State> {
                         onKeyPress={data => this.xterm.sendData(data)}
                         onToggleNativeKeyboard={this.toggleNativeKeyboard}
                         onClose={() => {
-                            const textarea = this.container.querySelector(
+                            const textarea = this.xtermContainer?.querySelector(
                                 '.xterm-helper-textarea'
                             ) as HTMLTextAreaElement;
                             if (textarea) {
                                 textarea.setAttribute('inputmode', 'none');
                                 textarea.blur();
                             }
-                            this.setState({ showKeyboard: false, nativeKeyboardActive: false }, () => {
-                                document.documentElement.style.removeProperty('--kbd-actual-height');
-                                this.xterm.fit();
-                            });
+                            this.setState({ showKeyboard: false, nativeKeyboardActive: false });
                         }}
                     />
                 )}
@@ -397,24 +392,18 @@ export class Terminal extends Component<Props, State> {
 
     @bind
     toggleNativeKeyboard() {
-        const textarea = this.container.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement;
+        const textarea = this.xtermContainer?.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement;
         if (textarea) {
             const currentMode = textarea.getAttribute('inputmode');
             if (currentMode === 'none') {
                 textarea.setAttribute('inputmode', 'text');
                 textarea.focus();
-                this.setState({ nativeKeyboardActive: true }, () => {
-                    this.syncKeyboardHeight();
-                    this.xterm.fit();
-                });
+                this.setState({ nativeKeyboardActive: true });
             } else {
                 textarea.setAttribute('inputmode', 'none');
                 textarea.blur();
                 textarea.focus();
-                this.setState({ nativeKeyboardActive: false }, () => {
-                    this.syncKeyboardHeight();
-                    this.xterm.fit();
-                });
+                this.setState({ nativeKeyboardActive: false });
             }
         }
     }

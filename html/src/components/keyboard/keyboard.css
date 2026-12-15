@@ -4,9 +4,8 @@
 }
 
 .virtual-keyboard-container {
-  position: fixed;
-  bottom: 0;
-  left: 0;
+  position: relative;
+  flex: 0 0 auto;
   width: 100%;
   box-sizing: border-box;
   background: rgba(26, 26, 28, 0.98);
@@ -408,7 +407,7 @@
 
 .floating-keyboard-btn {
   position: fixed;
-  bottom: 20px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
   right: 20px;
   z-index: 99;
   width: 48px;
